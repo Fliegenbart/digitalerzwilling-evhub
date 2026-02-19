@@ -1,0 +1,17 @@
+services:
+  twin-core:
+    container_name: twin-core
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        INSTALL_HIL_EXTRAS: "false"
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      TWIN_DATA_DIR: /app/data
+    volumes:
+      - /srv/twin/data:/app/data
+    ports:
+      - "127.0.0.1:8000:8000"

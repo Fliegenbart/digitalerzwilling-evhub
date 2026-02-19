@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
+
+from .mapping_profiles import resolve_adapter_config
+from .models import AdapterConfig
+
+
+class AdapterError(Exception):
+    """Raised when an adapter cannot connect, read or write."""
+
+
+class AdapterPlugin(ABC):
+    """Common plugin contract for HIL/SIL protocol adapters."""
+
+    @abstractmethod
+    def connect(self) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def read(self) -> dict[str, float | int | bool | str]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def write(self, setpoints: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def health(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def clock_sync(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def shutdown(self) -> None:
+        raise NotImplementedError
+
+
+def _parse_endpoint(endpoint: str, default_scheme: str, default_port: int) -> tuple[str, int, str]:
+    raw = endpoint.strip()
+    if "://" not in raw:
+        raw = f"{default_scheme}://{raw}"
+
+    parsed = urlparse(raw)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or default_port
+    normalized = f"{parsed.scheme or default_scheme}://{host}:{port}"
+    return host, port, normalized
+
+
+def _is_simulated(config: AdapterConfig) -> bool:
+    if config.transport == "sim":
+        return True
+    endpoint = (config.endpoint or "").strip().lower()
+    if endpoint.startswith("sim://"):
+        return True
+    if config.transport == "auto" and not endpoint:
+        return True
+    return False
+
+
+def _register_spec(spec: str) -> tuple[int, float]:
+    raw = spec.strip()
+    if "@" in raw:
+        register_str, scale_str = raw.split("@", 1)
+        scale = float(scale_str)
+    else:
+        register_str = raw
+        scale = 1.0
+
+    register = int(register_str)
+    # Accept both native address (0-based) and holding register notation (40001-based).
+    address = register - 40001 if register >= 40001 else register
+    return max(0, address), scale if scale != 0 else 1.0
+
+
+def _coerce_numeric(value: Any) -> float:
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        lv = value.strip().lower()
+        if lv in {"true", "on", "1"}:
+            return 1.0
+        if lv in {"false", "off", "0"}:
+            return 0.0
+        return float(value)
+    raise ValueError(f"Unsupported numeric value: {value!r}")
+
+
+def _coerce_payload(value: Any) -> str:
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value)
+
+
+@dataclass
+class SimulatedAdapter(AdapterPlugin):
+    config: AdapterConfig
+    protocol: str
+    connected: bool = False
+    last_setpoints: dict[str, Any] = field(default_factory=dict)
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def read(self) -> dict[str, float | int | bool | str]:
+        return {
+            **self.last_setpoints,
+            "connected": self.connected,
+            "endpoint": self.config.endpoint,
+            "protocol": self.protocol,
+        }
+
+    def write(self, setpoints: dict[str, Any]) -> None:
+        self.last_setpoints = dict(setpoints)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "adapter": self.protocol,
+            "connected": self.connected,
+            "endpoint": self.config.endpoint,
+            "mapped_signals": len(self.config.mapping),
+            "transport": "sim",
+        }
+
+    def clock_sync(self) -> dict[str, Any]:
+        return {
+            "adapter": self.protocol,
+            "clock_state": "synchronized",
+            "offset_ms": 0.0,
+        }
+
+    def shutdown(self) -> None:
+        self.connected = False
+
+
+class ModbusAdapter(AdapterPlugin):
+    def __init__(self, config: AdapterConfig) -> None:
+        self.config = config
+        self.connected = False
+        self._client: Any = None
+        self._host = ""
+        self._port = 0
+
+    def connect(self) -> None:
+        try:
+            from pymodbus.client import ModbusTcpClient
+        except Exception as exc:  # pragma: no cover - depends on optional package
+            raise AdapterError(
+                "pymodbus is not installed; install optional dependency to enable live Modbus adapter"
+            ) from exc
+
+        self._host, self._port, _ = _parse_endpoint(self.config.endpoint, "tcp", 502)
+        self._client = ModbusTcpClient(self._host, port=self._port, timeout=self.config.timeout_ms / 1000.0)
+
+        if not self._client.connect():
+            raise AdapterError(f"Modbus connect failed: {self._host}:{self._port}")
+        self.connected = True
+
+    def read(self) -> dict[str, float | int | bool | str]:
+        if not self.connected or not self._client:
+            raise AdapterError("Modbus adapter is not connected")
+
+        values: dict[str, float | int | bool | str] = {}
+        for signal, spec in self.config.mapping.items():
+            address, scale = _register_spec(spec)
+            result = self._client.read_holding_registers(address=address, count=1)
+            if hasattr(result, "isError") and result.isError():
+                continue
+
+            registers = getattr(result, "registers", [])
+            if not registers:
+                continue
+
+            decoded = float(registers[0]) / scale
+            values[signal] = bool(round(decoded)) if signal.endswith("_on") else decoded
+
+        return values
+
+    def write(self, setpoints: dict[str, Any]) -> None:
+        if not self.connected or not self._client:
+            raise AdapterError("Modbus adapter is not connected")
+
+        for signal, spec in self.config.mapping.items():
+            if signal not in setpoints:
+                continue
+
+            address, scale = _register_spec(spec)
+            raw = int(round(_coerce_numeric(setpoints[signal]) * scale))
+            result = self._client.write_register(address=address, value=raw)
+            if hasattr(result, "isError") and result.isError():
+                raise AdapterError(f"Modbus write failed for signal '{signal}' at address {address}")
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "adapter": "modbus",
+            "connected": self.connected,
+            "endpoint": f"{self._host}:{self._port}" if self.connected else self.config.endpoint,
+            "mapped_signals": len(self.config.mapping),
+            "transport": "live",
+        }
+
+    def clock_sync(self) -> dict[str, Any]:
+        return {
+            "adapter": "modbus",
+            "clock_state": "n/a",
+            "offset_ms": 0.0,
+        }
+
+    def shutdown(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+        self.connected = False
+
+
+class OpcUaAdapter(AdapterPlugin):
+    def __init__(self, config: AdapterConfig) -> None:
+        self.config = config
+        self.connected = False
+        self._client: Any = None
+
+    def connect(self) -> None:
+        try:
+            from opcua import Client
+        except Exception as exc:  # pragma: no cover - depends on optional package
+            raise AdapterError(
+                "opcua is not installed; install optional dependency to enable live OPC UA adapter"
+            ) from exc
+
+        endpoint = self.config.endpoint.strip()
+        if not endpoint:
+            raise AdapterError("OPC UA endpoint is required in live mode")
+        if not endpoint.startswith("opc.tcp://"):
+            endpoint = f"opc.tcp://{endpoint}"
+
+        self._client = Client(endpoint, timeout=self.config.timeout_ms / 1000.0)
+        self._client.connect()
+        self.connected = True
+
+    def read(self) -> dict[str, float | int | bool | str]:
+        if not self.connected or self._client is None:
+            raise AdapterError("OPC UA adapter is not connected")
+
+        values: dict[str, float | int | bool | str] = {}
+        for signal, node_id in self.config.mapping.items():
+            node = self._client.get_node(node_id)
+            values[signal] = node.get_value()
+        return values
+
+    def write(self, setpoints: dict[str, Any]) -> None:
+        if not self.connected or self._client is None:
+            raise AdapterError("OPC UA adapter is not connected")
+
+        for signal, node_id in self.config.mapping.items():
+            if signal not in setpoints:
+                continue
+            node = self._client.get_node(node_id)
+            node.set_value(setpoints[signal])
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "adapter": "opcua",
+            "connected": self.connected,
+            "endpoint": self.config.endpoint,
+            "mapped_signals": len(self.config.mapping),
+            "transport": "live",
+        }
+
+    def clock_sync(self) -> dict[str, Any]:
+        return {
+            "adapter": "opcua",
+            "clock_state": "synchronized",
+            "offset_ms": 0.0,
+        }
+
+    def shutdown(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.disconnect()
+            except Exception:
+                pass
+        self.connected = False
+
+
+class MqttAdapter(AdapterPlugin):
+    def __init__(self, config: AdapterConfig) -> None:
+        self.config = config
+        self.connected = False
+        self._client: Any = None
+        self._last_values: dict[str, float | int | bool | str] = {}
+        self._topic_to_signal = {topic: signal for signal, topic in self.config.mapping.items()}
+
+    def connect(self) -> None:
+        try:
+            import paho.mqtt.client as mqtt
+        except Exception as exc:  # pragma: no cover - depends on optional package
+            raise AdapterError(
+                "paho-mqtt is not installed; install optional dependency to enable live MQTT adapter"
+            ) from exc
+
+        host, port, _ = _parse_endpoint(self.config.endpoint or "mqtt://127.0.0.1:1883", "mqtt", 1883)
+
+        def on_connect(client: Any, _userdata: Any, _flags: Any, rc: int, _properties: Any = None) -> None:
+            if rc == 0:
+                for topic in self._topic_to_signal:
+                    client.subscribe(topic)
+
+        def on_message(_client: Any, _userdata: Any, message: Any) -> None:
+            signal = self._topic_to_signal.get(message.topic)
+            if not signal:
+                return
+            raw = message.payload.decode("utf-8", errors="ignore")
+            try:
+                if raw.lower() in {"true", "false"}:
+                    self._last_values[signal] = raw.lower() == "true"
+                else:
+                    self._last_values[signal] = float(raw)
+            except Exception:
+                self._last_values[signal] = raw
+
+        self._client = mqtt.Client()
+        self._client.on_connect = on_connect
+        self._client.on_message = on_message
+        self._client.connect(host, port, keepalive=max(5, self.config.timeout_ms // 1000))
+        self._client.loop_start()
+        self.connected = True
+
+    def read(self) -> dict[str, float | int | bool | str]:
+        return dict(self._last_values)
+
+    def write(self, setpoints: dict[str, Any]) -> None:
+        if not self.connected or self._client is None:
+            raise AdapterError("MQTT adapter is not connected")
+
+        for signal, topic in self.config.mapping.items():
+            if signal not in setpoints:
+                continue
+            self._client.publish(topic, _coerce_payload(setpoints[signal]), qos=1, retain=False)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "adapter": "mqtt",
+            "connected": self.connected,
+            "endpoint": self.config.endpoint,
+            "mapped_signals": len(self.config.mapping),
+            "transport": "live",
+        }
+
+    def clock_sync(self) -> dict[str, Any]:
+        return {
+            "adapter": "mqtt",
+            "clock_state": "n/a",
+            "offset_ms": 0.0,
+        }
+
+    def shutdown(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.loop_stop()
+                self._client.disconnect()
+            except Exception:
+                pass
+        self.connected = False
+
+
+def build_adapters(configs: list[AdapterConfig]) -> list[AdapterPlugin]:
+    adapters: list[AdapterPlugin] = []
+    for raw_cfg in configs:
+        if not raw_cfg.enabled:
+            continue
+
+        cfg = resolve_adapter_config(raw_cfg)
+
+        if _is_simulated(cfg):
+            adapters.append(SimulatedAdapter(config=cfg, protocol=cfg.name))
+            continue
+
+        if cfg.name == "modbus":
+            adapters.append(ModbusAdapter(cfg))
+        elif cfg.name == "mqtt":
+            adapters.append(MqttAdapter(cfg))
+        elif cfg.name == "opcua":
+            adapters.append(OpcUaAdapter(cfg))
+
+    return adapters
