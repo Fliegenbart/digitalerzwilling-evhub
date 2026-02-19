@@ -98,3 +98,43 @@ Run 100 stability runs with simulated adapters:
 cd backend
 python scripts/gate_a_sim_runs.py --base-url http://127.0.0.1:8000 --runs 100
 ```
+
+## SIL Fault Injection (Watchdog)
+
+For deterministic watchdog-failure tests in SIL, use the adapter endpoint convention:
+
+```text
+sim://fault-watchdog?after_successes=<int>&mode=<once|always>
+```
+
+Examples:
+
+- Forced fail after timeout path (`mode=always`):
+
+```json
+{
+  "name": "modbus",
+  "enabled": true,
+  "endpoint": "sim://fault-watchdog?after_successes=0&mode=always",
+  "watchdog_enabled": true,
+  "watchdog_signal": "40100@1",
+  "watchdog_interval_ms": 200,
+  "watchdog_timeout_ms": 300
+}
+```
+
+- Single miss with recovery (`mode=once`):
+
+```json
+{
+  "name": "modbus",
+  "enabled": true,
+  "endpoint": "sim://fault-watchdog?after_successes=0&mode=once",
+  "watchdog_enabled": true,
+  "watchdog_signal": "40100@1",
+  "watchdog_interval_ms": 200,
+  "watchdog_timeout_ms": 1000
+}
+```
+
+Important: this endpoint mode is for SIL/testing only and must not be used for production live adapter endpoints.

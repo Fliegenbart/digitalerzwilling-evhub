@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import logging
+from hashlib import sha256
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+from .config import Settings
 from .adapters import build_adapters
 from .deterministic import run_simulation
-from .models import ModelPack, RunRecord, RunRequest, RunState, RunStatus, ScenarioDefinition
+from .models import ModelPack, RunRecord, RunRequest, RunState, RunStatus, SafetyResponse, SafetySummary, ScenarioDefinition
 from .reporting import build_report_payload, write_pdf_report
 from .storage import FileStorage, StorageError
 
@@ -21,9 +23,39 @@ def _log_event(event: str, **fields: str | int | float | bool | None) -> None:
 
 
 class RunService:
-    def __init__(self, storage: FileStorage) -> None:
+    def __init__(self, storage: FileStorage, settings: Settings) -> None:
         self.storage = storage
+        self.settings = settings
         self._lock = Lock()
+
+    @staticmethod
+    def _canon_json_bytes(payload: dict) -> bytes:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    def _compute_audit_fingerprint(
+        self,
+        run_request: RunRequest,
+        scenario: ScenarioDefinition,
+        model_pack: ModelPack,
+        telemetry_path: Path,
+    ) -> str:
+        digest = sha256()
+        digest.update(b"run_request\n")
+        digest.update(self._canon_json_bytes(run_request.model_dump(mode="json")))
+        digest.update(b"\nscenario\n")
+        digest.update(self._canon_json_bytes(scenario.model_dump(mode="json")))
+        digest.update(b"\nmodel_pack\n")
+        digest.update(self._canon_json_bytes(model_pack.model_dump(mode="json")))
+        digest.update(b"\ntelemetry\n")
+        digest.update(telemetry_path.read_bytes())
+        return digest.hexdigest()
+
+    def recompute_audit_fingerprint(self, run_id: str) -> str:
+        record = self.storage.get_run_record(run_id)
+        scenario = self.storage.get_scenario(record.request.scenario_id)
+        model_pack = self.storage.get_model_pack(record.request.model_pack_id)
+        telemetry_path = self.get_run_telemetry_path(run_id)
+        return self._compute_audit_fingerprint(record.request, scenario, model_pack, telemetry_path)
 
     def create_scenario(self, scenario: ScenarioDefinition) -> ScenarioDefinition:
         self.storage.save_scenario(scenario)
@@ -60,7 +92,12 @@ class RunService:
             seed=request.seed,
             realtime_mode=request.realtime_mode,
         )
-        record = RunRecord(status=status, request=request)
+        record = RunRecord(
+            status=status,
+            request=request,
+            build_meta={"backend_git_commit": self.settings.build_git_commit},
+            hardware_meta=request.hardware_meta,
+        )
         self.storage.save_run_record(record)
         _log_event(
             "run_queued",
@@ -103,6 +140,7 @@ class RunService:
             )
 
             telemetry_path = self.storage.save_telemetry(run_id, result.telemetry)
+            audit_fingerprint = self._compute_audit_fingerprint(record.request, scenario, model_pack, telemetry_path)
 
             with self._lock:
                 record = self.storage.get_run_record(run_id)
@@ -113,7 +151,9 @@ class RunService:
                 record = self.storage.get_run_record(run_id)
                 record.status.pass_fail = result.pass_fail
                 record.summary = result.summary
+                record.summary.audit_fingerprint_sha256 = audit_fingerprint
                 record.assertion_results = result.assertion_results
+                record.watchdog_summary = result.watchdog_summary
 
                 payload = build_report_payload(record, result.summary, result.assertion_results)
                 report_json_path = self.storage.save_run_report(run_id, payload)
@@ -129,6 +169,26 @@ class RunService:
                 record.status.progress = 100
                 record.status.end_ts = datetime.now(timezone.utc)
                 self.storage.save_run_record(record)
+                if result.watchdog_summary.watchdog_fail_safe:
+                    _log_event(
+                        "watchdog_fail_safe",
+                        run_id=run_id,
+                        reason=result.watchdog_summary.fail_reason,
+                        misses=result.watchdog_summary.watchdog_misses,
+                    )
+                elif result.watchdog_summary.watchdog_misses > 0:
+                    _log_event(
+                        "watchdog_miss",
+                        run_id=run_id,
+                        misses=result.watchdog_summary.watchdog_misses,
+                    )
+                elif result.watchdog_summary.watchdog_config_loaded:
+                    _log_event(
+                        "watchdog_tick_ok",
+                        run_id=run_id,
+                        ticks_ok=result.watchdog_summary.watchdog_ticks_ok,
+                        misses=result.watchdog_summary.watchdog_misses,
+                    )
                 _log_event(
                     "run_completed",
                     run_id=run_id,
@@ -143,6 +203,19 @@ class RunService:
                 failed.status.state = RunState.failed
                 failed.status.progress = 100
                 failed.status.error = str(exc)
+                if "watchdog_timeout" in str(exc):
+                    failed.watchdog_summary = SafetySummary(
+                        watchdog_config_loaded=True,
+                        watchdog_misses=1,
+                        watchdog_fail_safe=True,
+                        fail_reason=str(exc),
+                    )
+                    _log_event(
+                        "watchdog_fail_safe",
+                        run_id=run_id,
+                        state=RunState.failed.value,
+                        reason=str(exc),
+                    )
                 failed.status.end_ts = datetime.now(timezone.utc)
                 self.storage.save_run_record(failed)
                 _log_event(
@@ -168,3 +241,37 @@ class RunService:
         if not path.exists():
             raise StorageError(f"Telemetry for run '{run_id}' not found")
         return path
+
+    def get_run_safety(self, run_id: str) -> SafetyResponse:
+        record = self.storage.get_run_record(run_id)
+        summary = record.summary
+        recomputed = ""
+        fingerprint = ""
+        tick_avg = 0.0
+        tick_max = 0.0
+        tick_p99 = 0.0
+        if summary is not None:
+            tick_avg = summary.tick_drift_avg_ms
+            tick_max = summary.tick_drift_max_ms
+            tick_p99 = summary.tick_drift_p99_ms
+            fingerprint = summary.audit_fingerprint_sha256
+            telemetry_path = self.get_run_telemetry_path(run_id)
+            if telemetry_path.exists():
+                recomputed = self.recompute_audit_fingerprint(run_id)
+
+        return SafetyResponse(
+            run_id=run_id,
+            state=record.status.state,
+            watchdog_summary=record.watchdog_summary,
+            tick={
+                "avg_drift_ms": tick_avg,
+                "max_drift_ms": tick_max,
+                "p99_drift_ms": tick_p99,
+            },
+            audit={
+                "fingerprint_sha256": fingerprint,
+                "fingerprint_match": bool(fingerprint) and fingerprint == recomputed,
+                "backend_git_commit": record.build_meta.get("backend_git_commit", ""),
+                "firmware_versions": record.hardware_meta.get("firmware_versions", {}),
+            },
+        )

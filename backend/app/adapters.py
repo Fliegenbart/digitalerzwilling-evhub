@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .mapping_profiles import resolve_adapter_config
 from .models import AdapterConfig
@@ -37,6 +37,14 @@ class AdapterPlugin(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def watchdog_write(self, ts_ms: int) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def watchdog_health(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
     def shutdown(self) -> None:
         raise NotImplementedError
 
@@ -62,6 +70,31 @@ def _is_simulated(config: AdapterConfig) -> bool:
     if config.transport == "auto" and not endpoint:
         return True
     return False
+
+
+def _parse_watchdog_fault_endpoint(endpoint: str) -> tuple[bool, int, str]:
+    raw = (endpoint or "").strip()
+    if not raw:
+        return False, 0, "always"
+
+    parsed = urlparse(raw)
+    target = (parsed.netloc or parsed.path.lstrip("/")).strip().lower()
+    if parsed.scheme != "sim" or target != "fault-watchdog":
+        return False, 0, "always"
+
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    after_successes_raw = query.get("after_successes", ["0"])[0]
+    mode = query.get("mode", ["always"])[0].strip().lower()
+
+    try:
+        after_successes = max(0, int(after_successes_raw))
+    except ValueError:
+        after_successes = 0
+
+    if mode not in {"once", "always"}:
+        mode = "always"
+
+    return True, after_successes, mode
 
 
 def _register_spec(spec: str) -> tuple[int, float]:
@@ -106,6 +139,8 @@ class SimulatedAdapter(AdapterPlugin):
     protocol: str
     connected: bool = False
     last_setpoints: dict[str, Any] = field(default_factory=dict)
+    watchdog_state: bool = False
+    watchdog_last_ts_ms: int = 0
 
     def connect(self) -> None:
         self.connected = True
@@ -140,6 +175,61 @@ class SimulatedAdapter(AdapterPlugin):
     def shutdown(self) -> None:
         self.connected = False
 
+    def watchdog_write(self, ts_ms: int) -> None:
+        if not self.config.watchdog_enabled:
+            return
+        self.watchdog_state = not self.watchdog_state
+        self.watchdog_last_ts_ms = ts_ms
+
+    def watchdog_health(self) -> dict[str, Any]:
+        return {
+            "enabled": self.config.watchdog_enabled,
+            "signal": self.config.watchdog_signal,
+            "last_ts_ms": self.watchdog_last_ts_ms,
+            "state": self.watchdog_state,
+        }
+
+
+@dataclass
+class FaultWatchdogSimulatedAdapter(SimulatedAdapter):
+    after_successes: int = 0
+    mode: str = "always"
+    watchdog_attempts: int = 0
+    watchdog_failures: int = 0
+    _once_injected: bool = False
+
+    def watchdog_write(self, ts_ms: int) -> None:
+        if not self.config.watchdog_enabled:
+            super().watchdog_write(ts_ms)
+            return
+
+        self.watchdog_attempts += 1
+        should_fail = self.watchdog_attempts > self.after_successes
+        if self.mode == "once":
+            should_fail = should_fail and not self._once_injected
+
+        if should_fail:
+            self.watchdog_failures += 1
+            self._once_injected = True
+            raise AdapterError(f"injected_watchdog_failure:{self.config.name}:{self.watchdog_attempts}")
+
+        super().watchdog_write(ts_ms)
+
+    def watchdog_health(self) -> dict[str, Any]:
+        health = super().watchdog_health()
+        health.update(
+            {
+                "fault_injection": {
+                    "enabled": True,
+                    "after_successes": self.after_successes,
+                    "mode": self.mode,
+                    "attempts": self.watchdog_attempts,
+                    "failures": self.watchdog_failures,
+                }
+            }
+        )
+        return health
+
 
 class ModbusAdapter(AdapterPlugin):
     def __init__(self, config: AdapterConfig) -> None:
@@ -148,6 +238,8 @@ class ModbusAdapter(AdapterPlugin):
         self._client: Any = None
         self._host = ""
         self._port = 0
+        self._watchdog_state = 0
+        self._watchdog_last_ts_ms = 0
 
     def connect(self) -> None:
         try:
@@ -222,12 +314,38 @@ class ModbusAdapter(AdapterPlugin):
                 pass
         self.connected = False
 
+    def watchdog_write(self, ts_ms: int) -> None:
+        if not self.config.watchdog_enabled:
+            return
+        if not self.connected or not self._client:
+            raise AdapterError("Modbus adapter is not connected")
+        if not self.config.watchdog_signal:
+            raise AdapterError("Missing watchdog_signal for Modbus adapter")
+
+        address, scale = _register_spec(self.config.watchdog_signal)
+        self._watchdog_state = 0 if self._watchdog_state else 1
+        raw = int(round(self._watchdog_state * scale))
+        result = self._client.write_register(address=address, value=raw)
+        if hasattr(result, "isError") and result.isError():
+            raise AdapterError(f"Modbus watchdog write failed at address {address}")
+        self._watchdog_last_ts_ms = ts_ms
+
+    def watchdog_health(self) -> dict[str, Any]:
+        return {
+            "enabled": self.config.watchdog_enabled,
+            "signal": self.config.watchdog_signal,
+            "last_ts_ms": self._watchdog_last_ts_ms,
+            "state": bool(self._watchdog_state),
+        }
+
 
 class OpcUaAdapter(AdapterPlugin):
     def __init__(self, config: AdapterConfig) -> None:
         self.config = config
         self.connected = False
         self._client: Any = None
+        self._watchdog_state = False
+        self._watchdog_last_ts_ms = 0
 
     def connect(self) -> None:
         try:
@@ -291,6 +409,27 @@ class OpcUaAdapter(AdapterPlugin):
                 pass
         self.connected = False
 
+    def watchdog_write(self, ts_ms: int) -> None:
+        if not self.config.watchdog_enabled:
+            return
+        if not self.connected or self._client is None:
+            raise AdapterError("OPC UA adapter is not connected")
+        if not self.config.watchdog_signal:
+            raise AdapterError("Missing watchdog_signal for OPC UA adapter")
+
+        self._watchdog_state = not self._watchdog_state
+        node = self._client.get_node(self.config.watchdog_signal)
+        node.set_value(self._watchdog_state)
+        self._watchdog_last_ts_ms = ts_ms
+
+    def watchdog_health(self) -> dict[str, Any]:
+        return {
+            "enabled": self.config.watchdog_enabled,
+            "signal": self.config.watchdog_signal,
+            "last_ts_ms": self._watchdog_last_ts_ms,
+            "state": self._watchdog_state,
+        }
+
 
 class MqttAdapter(AdapterPlugin):
     def __init__(self, config: AdapterConfig) -> None:
@@ -299,6 +438,8 @@ class MqttAdapter(AdapterPlugin):
         self._client: Any = None
         self._last_values: dict[str, float | int | bool | str] = {}
         self._topic_to_signal = {topic: signal for signal, topic in self.config.mapping.items()}
+        self._watchdog_state = False
+        self._watchdog_last_ts_ms = 0
 
     def connect(self) -> None:
         try:
@@ -372,6 +513,26 @@ class MqttAdapter(AdapterPlugin):
                 pass
         self.connected = False
 
+    def watchdog_write(self, ts_ms: int) -> None:
+        if not self.config.watchdog_enabled:
+            return
+        if not self.connected or self._client is None:
+            raise AdapterError("MQTT adapter is not connected")
+        if not self.config.watchdog_signal:
+            raise AdapterError("Missing watchdog_signal for MQTT adapter")
+
+        self._watchdog_state = not self._watchdog_state
+        self._client.publish(self.config.watchdog_signal, _coerce_payload(self._watchdog_state), qos=1, retain=False)
+        self._watchdog_last_ts_ms = ts_ms
+
+    def watchdog_health(self) -> dict[str, Any]:
+        return {
+            "enabled": self.config.watchdog_enabled,
+            "signal": self.config.watchdog_signal,
+            "last_ts_ms": self._watchdog_last_ts_ms,
+            "state": self._watchdog_state,
+        }
+
 
 def build_adapters(configs: list[AdapterConfig]) -> list[AdapterPlugin]:
     adapters: list[AdapterPlugin] = []
@@ -382,7 +543,18 @@ def build_adapters(configs: list[AdapterConfig]) -> list[AdapterPlugin]:
         cfg = resolve_adapter_config(raw_cfg)
 
         if _is_simulated(cfg):
-            adapters.append(SimulatedAdapter(config=cfg, protocol=cfg.name))
+            inject_fault, after_successes, mode = _parse_watchdog_fault_endpoint(cfg.endpoint)
+            if inject_fault:
+                adapters.append(
+                    FaultWatchdogSimulatedAdapter(
+                        config=cfg,
+                        protocol=cfg.name,
+                        after_successes=after_successes,
+                        mode=mode,
+                    )
+                )
+            else:
+                adapters.append(SimulatedAdapter(config=cfg, protocol=cfg.name))
             continue
 
         if cfg.name == "modbus":

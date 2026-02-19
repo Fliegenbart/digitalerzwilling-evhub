@@ -82,6 +82,10 @@ class AdapterConfig(BaseModel):
     transport: Literal["auto", "sim", "live"] = "auto"
     timeout_ms: int = Field(default=2000, ge=100, le=60_000)
     mapping: dict[str, str] = Field(default_factory=dict)
+    watchdog_enabled: bool = False
+    watchdog_signal: str = ""
+    watchdog_interval_ms: int = Field(default=500, ge=100, le=10_000)
+    watchdog_timeout_ms: int = Field(default=1000, ge=200, le=20_000)
 
 
 class MappingProfileAdapter(BaseModel):
@@ -116,6 +120,7 @@ class RunRequest(BaseModel):
     realtime_mode: Literal["sil", "hil_realtime"] = "sil"
     adapters: list[AdapterConfig] = Field(default_factory=list)
     assertions: list[AssertionSpec] = Field(default_factory=list)
+    hardware_meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class TelemetrySample(BaseModel):
@@ -146,6 +151,20 @@ class RunSummary(BaseModel):
     final_soc_pct: float
     io_latency_p99_ms: float
     telemetry_hash: str
+    tick_target_ms: int = 0
+    tick_drift_avg_ms: float = 0.0
+    tick_drift_max_ms: float = 0.0
+    tick_drift_p99_ms: float = 0.0
+    audit_fingerprint_sha256: str = ""
+
+
+class SafetySummary(BaseModel):
+    watchdog_config_loaded: bool = False
+    watchdog_ticks_ok: int = 0
+    watchdog_misses: int = 0
+    watchdog_fail_safe: bool = False
+    fail_reason: str = ""
+    last_heartbeat_ts_ms: int = 0
 
 
 class RunStatus(BaseModel):
@@ -168,6 +187,9 @@ class RunRecord(BaseModel):
     request: RunRequest
     summary: RunSummary | None = None
     assertion_results: list[AssertionResult] = Field(default_factory=list)
+    build_meta: dict[str, Any] = Field(default_factory=dict)
+    hardware_meta: dict[str, Any] = Field(default_factory=dict)
+    watchdog_summary: SafetySummary = Field(default_factory=SafetySummary)
 
 
 class HealthResponse(BaseModel):
@@ -183,6 +205,14 @@ class ReadyResponse(BaseModel):
     profile_count: int = Field(ge=0)
     checks: dict[str, bool] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class SafetyResponse(BaseModel):
+    run_id: str
+    state: RunState
+    watchdog_summary: SafetySummary
+    tick: dict[str, float]
+    audit: dict[str, Any]
 
 
 class ListResponse(BaseModel):

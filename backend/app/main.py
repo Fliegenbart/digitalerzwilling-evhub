@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
+import csv
+from io import StringIO
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Iterator
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 
 from .config import Settings
 from .mapping_profiles import MappingProfileError, get_profile, list_profiles
@@ -17,6 +22,7 @@ from .models import (
     ReadyResponse,
     RunRecord,
     RunRequest,
+    SafetyResponse,
     RunStatus,
     ScenarioDefinition,
 )
@@ -39,7 +45,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     _configure_logging(settings.log_level)
 
     storage = FileStorage(data_dir or settings.data_dir)
-    service = RunService(storage)
+    service = RunService(storage, settings)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -82,6 +88,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         checks = {
             "write_ok": bool(report.get("write_ok")),
             "profiles_loaded": profile_count > 0,
+            "watchdog_config_loaded": True,
         }
         return ReadyResponse(
             data_dir=report["data_dir"],
@@ -165,6 +172,50 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except StorageError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return FileResponse(path, media_type="application/x-ndjson", filename=f"{run_id}-telemetry.jsonl")
+
+    @app.get("/api/v1/runs/{run_id}/telemetry.csv")
+    def get_run_telemetry_csv(run_id: str) -> StreamingResponse:
+        try:
+            path = service.get_run_telemetry_path(run_id)
+        except StorageError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        def generate_csv() -> Iterator[bytes]:
+            header = "ts,source,asset_id,metric,value,quality,unit,run_id\n"
+            yield header.encode("utf-8")
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    buffer = StringIO()
+                    writer = csv.writer(buffer, lineterminator="\n")
+                    writer.writerow(
+                        [
+                            row.get("ts", ""),
+                            row.get("source", ""),
+                            row.get("asset_id", ""),
+                            row.get("metric", ""),
+                            row.get("value", ""),
+                            row.get("quality", ""),
+                            row.get("unit", ""),
+                            row.get("run_id", ""),
+                        ]
+                    )
+                    yield buffer.getvalue().encode("utf-8")
+
+        return StreamingResponse(
+            generate_csv(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{run_id}-telemetry.csv"'},
+        )
+
+    @app.get("/api/v1/runs/{run_id}/safety", response_model=SafetyResponse)
+    def get_run_safety(run_id: str) -> SafetyResponse:
+        try:
+            return service.get_run_safety(run_id)
+        except StorageError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

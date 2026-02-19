@@ -71,6 +71,7 @@ In Vercel Environment Variables setzen:
 ```bash
 curl https://api-twin.<deine-domain>/api/v1/health
 curl https://api-twin.<deine-domain>/api/v1/ready
+curl https://api-twin.<deine-domain>/api/v1/runs/<run_id>/safety
 ./deploy/checks/cors-smoke.sh https://api-twin.<deine-domain> https://<deine-vercel-domain>
 ```
 
@@ -88,3 +89,16 @@ python scripts/gate_a_sim_runs.py --base-url https://api-twin.<deine-domain> --r
 - FileStorage auf `/srv/twin/data`
 - Keine API-Auth (Absicherung durch TLS + IP-Allowlist + CORS)
 - Adapter-Rollout stufenweise (`sim://` zuerst, Live-Adapter nach Gate)
+
+## Phase-1 Hardening (OT + Audit)
+
+- CSV-Export API: `GET /api/v1/runs/{run_id}/telemetry.csv`
+- Safety-API: `GET /api/v1/runs/{run_id}/safety`
+- Audit-Fingerprint (SHA-256) in `RunSummary` + PDF-Report
+- Tick-Drift-Metriken (`avg`, `max`, `p99`) in Summary/Report
+- Watchdog-Zusammenfassung in Run-Record/Safety-API
+
+Dokumente:
+
+- `/Users/davidwegener/Desktop/TestingLab/DigitalerZwillingBundeswehr/docs/OT_SAFETY_RUNBOOK.md`
+- `/Users/davidwegener/Desktop/TestingLab/DigitalerZwillingBundeswehr/docs/COMTRADE_ROADMAP.md`

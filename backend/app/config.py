@@ -10,6 +10,7 @@ class Settings:
     data_dir: Path
     allowed_origins: list[str]
     log_level: str
+    build_git_commit: str
 
 
     @staticmethod
@@ -27,4 +28,5 @@ class Settings:
             data_dir=Path(raw_data_dir).resolve(),
             allowed_origins=origins,
             log_level=os.getenv("TWIN_LOG_LEVEL", "INFO").upper(),
+            build_git_commit=os.getenv("TWIN_BUILD_GIT_COMMIT", ""),
         )

@@ -210,9 +210,10 @@ function parseTelemetryJsonl(text) {
   return text.trim().split("\n").map(line => JSON.parse(line));
 }
 
-function stateFromTwinRecord(prev, record, telemetry, cfg) {
+function stateFromTwinRecord(prev, record, telemetry, cfg, safety = null) {
   const summary = record?.summary || {};
   const status = record?.status || {};
+  const watchdog = safety?.watchdog_summary || record?.watchdog_summary || {};
   const byTs = new Map();
 
   for (const s of telemetry) {
@@ -259,6 +260,15 @@ function stateFromTwinRecord(prev, record, telemetry, cfg) {
     remoteRunId: status.run_id || prev.remoteRunId || null,
     remoteRunState: status.state || prev.remoteRunState || null,
     remoteRunProgress: status.progress ?? prev.remoteRunProgress ?? 0,
+    tickDriftAvgMs: Number(summary.tick_drift_avg_ms ?? prev.tickDriftAvgMs ?? 0),
+    tickDriftMaxMs: Number(summary.tick_drift_max_ms ?? prev.tickDriftMaxMs ?? 0),
+    tickDriftP99Ms: Number(summary.tick_drift_p99_ms ?? prev.tickDriftP99Ms ?? 0),
+    auditFingerprintSha256: String(summary.audit_fingerprint_sha256 || prev.auditFingerprintSha256 || ""),
+    watchdogConfigLoaded: Boolean(watchdog.watchdog_config_loaded),
+    watchdogTicksOk: Number(watchdog.watchdog_ticks_ok ?? 0),
+    watchdogMisses: Number(watchdog.watchdog_misses ?? 0),
+    watchdogFailSafe: Boolean(watchdog.watchdog_fail_safe),
+    watchdogFailReason: String(watchdog.fail_reason || ""),
   };
 }
 
@@ -778,6 +788,9 @@ function mkState(cfg) {
     // Twin Core backend run state
     remoteRunId:null, remoteRunState:null, remoteRunProgress:0,
     remoteApiStatus:"unknown", remoteApiLatencyMs:null,
+    tickDriftAvgMs:0, tickDriftMaxMs:0, tickDriftP99Ms:0,
+    auditFingerprintSha256:"",
+    watchdogConfigLoaded:false, watchdogTicksOk:0, watchdogMisses:0, watchdogFailSafe:false, watchdogFailReason:"",
   };
 }
 
@@ -1328,11 +1341,20 @@ export default function HiLPro() {
         if (status.state === "completed") {
           clearRemotePolling();
           const record = await fetchJsonWithTimeout(`${baseUrl}/api/v1/runs/${runId}/record`, {}, 8000);
+          const safety = await fetchJsonWithTimeout(`${baseUrl}/api/v1/runs/${runId}/safety`, {}, 8000);
           const telemetryRes = await fetch(`${baseUrl}/api/v1/runs/${runId}/telemetry`);
           if (!telemetryRes.ok) throw new Error(`Telemetry fetch failed (${telemetryRes.status})`);
           const telemetry = parseTelemetryJsonl(await telemetryRes.text());
-          setSt(prev=>stateFromTwinRecord(prev, record, telemetry, c));
+          setSt(prev=>stateFromTwinRecord(prev, record, telemetry, c, safety));
           log(`Twin Run ${runId}: ${record.status?.pass_fail ? "BESTANDEN" : "DURCHGEFALLEN"}`, record.status?.pass_fail ? "success" : "error");
+          log(
+            `Jitter avg/max/p99: ${Number(record?.summary?.tick_drift_avg_ms || 0).toFixed(2)}/${Number(record?.summary?.tick_drift_max_ms || 0).toFixed(2)}/${Number(record?.summary?.tick_drift_p99_ms || 0).toFixed(2)} ms`,
+            "metric"
+          );
+          log(
+            `Watchdog: ok=${Number(safety?.watchdog_summary?.watchdog_ticks_ok || 0)} misses=${Number(safety?.watchdog_summary?.watchdog_misses || 0)} failSafe=${Boolean(safety?.watchdog_summary?.watchdog_fail_safe)}`,
+            safety?.watchdog_summary?.watchdog_fail_safe ? "error" : "info"
+          );
           (record.assertion_results || []).forEach(a=>{
             log(`${a.passed?"✓":"✕"} ${a.name}: ${a.observed} (${a.metric} ${a.op} ${a.threshold})`, a.passed ? "success" : "error");
           });
@@ -1372,12 +1394,29 @@ export default function HiLPro() {
 
   // ─── CSV EXPORT ───
   const exportCSV = useCallback(()=>{
+    if (cfg.twinUseBackend && st.remoteRunId) {
+      const baseUrl = normalizeBaseUrl(cfg.twinApiBaseUrl);
+      if (!baseUrl) {
+        log("CSV-Export fehlgeschlagen: Twin API URL leer", "error");
+        return;
+      }
+      const url = `${baseUrl}/api/v1/runs/${st.remoteRunId}/telemetry.csv`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.download = `${st.remoteRunId}-telemetry.csv`;
+      a.click();
+      log(`CSV-Export gestartet: ${st.remoteRunId}-telemetry.csv`, "info");
+      return;
+    }
+
     const rows = ["t_ms,freq_Hz,volt_V,batt_kW,diesel_kW,soc_pct,load_kW,thd_pct,pv_kW,hour"];
     st.dataLog.forEach(d=>rows.push(`${d.t},${d.f.toFixed(3)},${d.v.toFixed(2)},${d.b.toFixed(2)},${d.d.toFixed(2)},${d.soc.toFixed(2)},${d.l.toFixed(1)},${d.thd.toFixed(2)},${d.pv.toFixed(1)},${d.h.toFixed(2)}`));
     const blob=new Blob([rows.join("\n")],{type:"text/csv"});
     const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
     a.download=`hil_test${st.activeTest||"data"}_${Date.now()}.csv`; a.click();
-  },[st.dataLog,st.activeTest]);
+  },[cfg.twinApiBaseUrl, cfg.twinUseBackend, log, st.activeTest, st.dataLog, st.remoteRunId]);
 
   const compliance = useMemo(()=>checkEN50160(st.fH,st.vH,cfg),[st.fH,st.vH,cfg]);
   const allPass = compliance.every(c=>c.pass);
@@ -1441,7 +1480,7 @@ export default function HiLPro() {
           <Bdg color={C.purple}>THD:{st.thd.toFixed(1)}%</Bdg>
           <span style={{fontSize:9,color:C.textDim}}>T+{st.simTime<60000?`${(st.simTime/1000).toFixed(1)}s`:`${(st.simTime/60000).toFixed(1)}m`}</span>
           <button onClick={()=>setShowCfg(!showCfg)} style={{background:showCfg?C.accent+"33":"transparent",border:`1px solid ${C.border}`,color:C.text,borderRadius:3,padding:"3px 8px",fontSize:9,cursor:"pointer"}}>⚙</button>
-          <button onClick={exportCSV} disabled={!st.dataLog.length} style={{background:"transparent",border:`1px solid ${C.border}`,color:st.dataLog.length?C.cyan:C.textDim,borderRadius:3,padding:"3px 8px",fontSize:9,cursor:st.dataLog.length?"pointer":"not-allowed"}}>CSV</button>
+          <button onClick={exportCSV} disabled={!st.dataLog.length && !(cfg.twinUseBackend && st.remoteRunId)} style={{background:"transparent",border:`1px solid ${C.border}`,color:(st.dataLog.length || (cfg.twinUseBackend && st.remoteRunId))?C.cyan:C.textDim,borderRadius:3,padding:"3px 8px",fontSize:9,cursor:(st.dataLog.length || (cfg.twinUseBackend && st.remoteRunId))?"pointer":"not-allowed"}}>CSV</button>
           {st.testResult&&<button onClick={()=>generateTestReport(st,cfg,compliance,st.activeTest)} style={{background:"transparent",border:`1px solid ${C.border}`,color:C.amber,borderRadius:3,padding:"3px 8px",fontSize:9,cursor:"pointer"}}>PDF</button>}
           <button onClick={reset} style={{background:"transparent",border:`1px solid ${C.border}`,color:C.text,borderRadius:3,padding:"3px 8px",fontSize:9,cursor:"pointer"}}>↺</button>
         </div>
@@ -1815,6 +1854,9 @@ export default function HiLPro() {
                     {l:"Blackout",v:`${st.blackoutMs.toFixed(0)} ms`,p:st.blackoutMs<500},
                     {l:"THD max",v:`${Math.max(...st.thdH).toFixed(1)}%`,p:Math.max(...st.thdH)<8},
                     {l:"Datenpunkte",v:`${st.dataLog.length}`,p:true},
+                    {l:"Tick Drift p99",v:`${st.tickDriftP99Ms.toFixed(2)} ms`,p:st.tickDriftP99Ms < 25},
+                    {l:"Watchdog",v:`ok:${st.watchdogTicksOk} miss:${st.watchdogMisses}`,p:!st.watchdogFailSafe},
+                    {l:"Audit SHA256",v:st.auditFingerprintSha256 ? `${st.auditFingerprintSha256.slice(0, 12)}...` : "n/a",p:Boolean(st.auditFingerprintSha256)},
                   ].map((m,i)=>(
                     <div key={i} style={{background:C.panelAlt,borderRadius:3,padding:6,border:`1px solid ${C.border}`}}>
                       <div style={{fontSize:8,color:C.textDim}}>{m.l}</div>
