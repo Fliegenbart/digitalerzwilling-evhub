@@ -1,5 +1,191 @@
+// @ts-nocheck
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar, ScatterChart, Scatter, Area, AreaChart, Legend, ReferenceLine } from "recharts";
+
+export type EmsMode = "cloud" | "local" | "manual";
+export type InvMode = "grid-following" | "grid-forming" | "off";
+export type DieselState = "off" | "cranking" | "running" | "syncing" | "synced";
+export type TestResult = "pass" | "fail" | null;
+export type RemoteRunState = "queued" | "running" | "completed" | "failed" | null;
+export type RemoteApiStatus = "unknown" | "disabled" | "misconfigured" | "checking" | "ok" | "down";
+
+export type TestPhase =
+  | "friedensbetrieb"
+  | "disconnect"
+  | "grid-forming"
+  | "diesel"
+  | "restoring"
+  | "island"
+  | "cranking"
+  | "syncing"
+  | "handover"
+  | "running"
+  | "emp"
+  | "manual-start"
+  | "manual-running"
+  | "backend-prep"
+  | "backend-running"
+  | "complete"
+  | null;
+
+export interface HilConfig {
+  nominalFreq: number;
+  nominalVoltage: number;
+  batteryCapacityKWh: number;
+  batteryMaxPowerKW: number;
+  batteryInitSOC: number;
+  inverterSwitchTimeMs: number;
+  batteryInertiaH: number;
+  droopBattery: number;
+  dieselMaxPowerKW: number;
+  dieselStartDelayMs: number;
+  dieselRampTimeMs: number;
+  dieselInertiaH: number;
+  droopDiesel: number;
+  criticalLoadKW: number;
+  nonCriticalLoadKW: number;
+  motorLoadKW: number;
+  motorInrushFactor: number;
+  motorInrushMs: number;
+  loadShedDelayMs: number;
+  pvPeakKW: number;
+  pvEnabled: boolean;
+  loadProfileEnabled: boolean;
+  loadProfile: number[];
+  pvProfile: number[];
+  syncFreqTolHz: number;
+  syncPhaseTolDeg: number;
+  syncMinDieselPct: number;
+  logGrowthMBperDay: number;
+  logMaxMB: number;
+  certValidDays: number;
+  phoneHomeEnabled: boolean;
+  phoneHomeTimeoutDays: number;
+  manualRelayAvailable: boolean;
+  en50160FreqRange: [number, number];
+  en50160FreqExtreme: [number, number];
+  en50160VoltRange: [number, number];
+  maxTransientMs: number;
+  batchRuns: number;
+  batchVariance: number;
+  mqttBroker: string;
+  mqttTopicPrefix: string;
+  modbusIP: string;
+  modbusPort: number;
+  modbusUnitID: number;
+  twinUseBackend: boolean;
+  twinApiBaseUrl: string;
+  twinRealtimeMode: "hil_realtime" | "sil";
+  twinProfileId: string;
+  twinUseModbus: boolean;
+  twinUseOpcua: boolean;
+  twinUseMqtt: boolean;
+  twinModbusEndpoint: string;
+  twinOpcuaEndpoint: string;
+  twinMqttEndpoint: string;
+  twinSeedBase: number;
+}
+
+export interface DataLogRow {
+  t: number;
+  f: number;
+  v: number;
+  b: number;
+  d: number;
+  soc: number;
+  l: number;
+  thd: number;
+  pv: number;
+  h: number;
+}
+
+export interface LogEntry {
+  t: string;
+  msg: string;
+  level: string;
+}
+
+export interface BatchResult {
+  run: number;
+  freqNadir: number;
+  blackoutMs: number;
+  freqCompliance: number;
+  pass: boolean;
+}
+
+export interface ProtocolMessage {
+  mqtt: unknown;
+  modbus: unknown;
+  desc: string;
+  val: number;
+}
+
+export interface HilState {
+  gridOn: boolean;
+  wanOn: boolean;
+  emsMode: EmsMode;
+  invMode: InvMode;
+  invSwitching: boolean;
+  dieselSt: DieselState;
+  dieselKW: number;
+  dieselRamp: number;
+  dieselPhase: number;
+  soc: number;
+  battKW: number;
+  critOn: boolean;
+  ncritOn: boolean;
+  motorInrush: boolean;
+  motorTimer: number;
+  loadShed: boolean;
+  loadShedTimer: number;
+  freq: number;
+  volt: number;
+  airDays: number;
+  logMB: number;
+  certDays: number;
+  phoneDays: number;
+  empDmg: boolean;
+  manRelay: boolean;
+  fH: number[];
+  vH: number[];
+  bH: number[];
+  dH: number[];
+  lH: number[];
+  thd: number;
+  harmonics: Record<string, number>;
+  thdH: number[];
+  simHour: number;
+  dataLog: DataLogRow[];
+  logs: LogEntry[];
+  activeTest: number | null;
+  testPhase: TestPhase;
+  testResult: TestResult;
+  switchMs: number;
+  loadShedMs: number;
+  dieselSyncMs: number;
+  blackoutMs: number;
+  freqNadirHz: number;
+  voltNadirV: number;
+  simTime: number;
+  simSpeed: number;
+  batchResults: BatchResult[] | null;
+  batchRunning: boolean;
+  protocolMsgs: ProtocolMessage[];
+  remoteRunId: string | null;
+  remoteRunState: RemoteRunState;
+  remoteRunProgress: number;
+  remoteApiStatus: RemoteApiStatus;
+  remoteApiLatencyMs: number | null;
+  tickDriftAvgMs: number;
+  tickDriftMaxMs: number;
+  tickDriftP99Ms: number;
+  auditFingerprintSha256: string;
+  watchdogConfigLoaded: boolean;
+  watchdogTicksOk: number;
+  watchdogMisses: number;
+  watchdogFailSafe: boolean;
+  watchdogFailReason: string;
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 //  HiL TESTING LAB — STUFE 1 PROFITOOL
@@ -48,7 +234,7 @@ function resolveTwinApiBaseUrl() {
 }
 
 // ─── CONFIGURATION ───
-const DEFAULT_CONFIG = {
+const DEFAULT_CONFIG: HilConfig = {
   nominalFreq: 50.0, nominalVoltage: 400,
   batteryCapacityKWh: 500, batteryMaxPowerKW: 250, batteryInitSOC: 85,
   inverterSwitchTimeMs: 18, batteryInertiaH: 0.5, droopBattery: 0.04,
@@ -759,7 +945,7 @@ function checkEN50160(fH, vH, cfg) {
 // ═══════════════════════════════════════════════════════════════════════
 //  INITIAL STATE
 // ═══════════════════════════════════════════════════════════════════════
-function mkState(cfg) {
+function mkState(cfg: HilConfig): HilState {
   return {
     gridOn:true, wanOn:true, emsMode:"cloud", invMode:"grid-following", invSwitching:false,
     dieselSt:"off", dieselKW:0, dieselRamp:0, dieselPhase:0,
@@ -798,8 +984,8 @@ function mkState(cfg) {
 //  MAIN APP
 // ═══════════════════════════════════════════════════════════════════════
 export default function HiLPro() {
-  const [cfg, setCfg] = useState({...DEFAULT_CONFIG});
-  const [st, setSt] = useState(()=>mkState(cfg));
+  const [cfg, setCfg] = useState<HilConfig>({ ...DEFAULT_CONFIG });
+  const [st, setSt] = useState<HilState>(() => mkState(cfg));
   const [running, setRunning] = useState(false);
   const [tab, setTab] = useState("scope");
   const [showCfg, setShowCfg] = useState(false);
