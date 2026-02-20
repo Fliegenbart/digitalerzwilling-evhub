@@ -5,6 +5,55 @@ Dieses Repository ist auf **Hybrid-HIL** ausgelegt:
 - Backend/Twin-Core API auf dem Lab-Server (Docker Compose)
 - Operator-UI auf Vercel (Vite/React)
 
+## Was ist das?
+
+Dieses Projekt ist ein digitaler Zwilling fuer ein Kasernen-Energy-Management-System (EMS) mit Fokus auf Stabilitaet, Resilienz und reproduzierbare HIL/SIL-Testkampagnen.
+
+Die Architektur trennt bewusst:
+
+- harten Regelbetrieb auf SPS/RTU
+- Soft-Real-Time-Orchestrierung, Szenarien und Auswertung im Python-Twin-Core
+
+## Was kann das Programm heute?
+
+- deterministische Simulationslaeufe (gleicher Seed -> gleiches Ergebnis)
+- Szenario-, Modellpaket- und Run-Orchestrierung via API
+- Adapter-Layer fuer Modbus/OPC UA/MQTT (sim und live)
+- Watchdog-/Dead-Man-Switch-Mechanik im Adapterpfad
+- Safety-Endpunkt mit Watchdog- und Timing-Zusammenfassung
+- Tick-Drift-Metriken (`avg`, `max`, `p99`) fuer Jitter-Transparenz
+- Audit-Fingerprint (SHA-256) ueber Eingaben + Telemetrie
+- Artefakte pro Run: `run.json`, `telemetry.jsonl`, `report.json`, `report.pdf`
+- CSV-Export fuer Engineering-Tools
+- Frontend Operator-Console mit lokalem Sim-Modus und Backend-Run-Modus
+
+## Was ist noch zu tun fuer echte Hardware im TestingLab?
+
+Vor produktivem HIL-Betrieb mit echter Hardware muessen diese Punkte abgeschlossen und abgenommen sein:
+
+1. Live-Mapping finalisieren:
+- echtes Tag-/Register-Mapping fuer OPC UA/Modbus je Testaufbau
+- Endpoint- und Timeout-Parameter pro Adapter verbindlich dokumentieren
+
+2. SPS-Safe-State verifizieren:
+- SPS muss bei Watchdog-Timeout hart in Safe-State gehen
+- Testnachweis: Kabelzug-/Container-Kill-Run gemaess Runbook
+
+3. Netz- und Sicherheitszonen scharf schalten:
+- Reverse Proxy + TLS Zertifikate produktiv
+- IP-Allowlist mit realen Lab-/Office-Ranges
+- nur Port 443 inbound, App-Port nicht direkt oeffentlich
+
+4. Stufenrollout einhalten:
+- Gate A: 100 sim-basierte Laeufe ohne Run-Verlust
+- Gate B: Live-Preflight mit echten Endpunkten
+- Gate C: begrenzter Live-Pilot mit taeglichem Review
+
+5. Operative Abnahme vorbereiten:
+- Runbook und Incident-Prozess im Team einueben
+- Referenzszenarien als versionierte Baseline einfrieren
+- Abnahmebericht mit Safety-, Audit- und Timing-Metriken erzeugen
+
 ## Struktur
 
 - `backend/` FastAPI Twin-Core Service
