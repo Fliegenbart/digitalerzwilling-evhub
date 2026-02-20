@@ -114,6 +114,65 @@ def _watchdog_model_pack_payload() -> dict:
     }
 
 
+def _ev_hub_scenario_payload() -> dict:
+    return {
+        "id": "scenario-ev-hub-v1",
+        "version": "1.0.0",
+        "description": "EV hub session orchestration baseline",
+        "duration_ms": 12000,
+        "tick_ms": 100,
+        "timeline_events": [],
+        "ev_session_events": [
+            {
+                "at_ms": 0,
+                "action": "session_arrival",
+                "session_id": "evs-1",
+                "requested_kwh": 0.02,
+                "max_power_kw": 60.0,
+                "departure_ms": 9000,
+                "priority": 2,
+            },
+            {
+                "at_ms": 1200,
+                "action": "session_arrival",
+                "session_id": "evs-2",
+                "requested_kwh": 0.03,
+                "max_power_kw": 40.0,
+                "departure_ms": 10000,
+                "priority": 1,
+            },
+        ],
+        "disturbances": [],
+        "expected_assertions": [],
+    }
+
+
+def _ev_hub_model_pack_payload() -> dict:
+    return {
+        "id": "model-pack-ev-hub-v1",
+        "site_profile": "ev-hub-lab",
+        "assets": [],
+        "parameter_set": {
+            "nominal_freq_hz": 50.0,
+            "nominal_voltage_v": 400.0,
+            "critical_load_kw": 30.0,
+            "noncritical_load_kw": 25.0,
+            "battery_capacity_kwh": 500.0,
+            "battery_soc_pct": 85.0,
+            "battery_max_kw": 250.0,
+            "diesel_max_kw": 400.0,
+            "diesel_start_delay_ms": 3500.0,
+            "diesel_ramp_time_ms": 14000.0,
+            "inverter_switch_time_ms": 18.0,
+            "load_shed_delay_ms": 150.0,
+            "ev_hub_max_power_kw": 70.0,
+            "ev_peak_shave_limit_kw": 60.0,
+            "ev_default_session_max_power_kw": 22.0,
+        },
+        "calibration_meta": {"source": "ev-hub-phase-1"},
+    }
+
+
 def test_health_endpoint(tmp_path) -> None:
     app = create_app(data_dir=tmp_path / "data")
     client = TestClient(app)
@@ -484,3 +543,38 @@ def test_same_seed_is_deterministic(tmp_path) -> None:
     first = run_once()
     second = run_once()
     assert first == second
+
+
+def test_ev_hub_run_populates_ev_kpis(tmp_path) -> None:
+    app = create_app(data_dir=tmp_path / "data")
+    client = TestClient(app)
+
+    assert client.post("/api/v1/scenarios", json=_ev_hub_scenario_payload()).status_code == 200
+    assert client.post("/api/v1/model-packs", json=_ev_hub_model_pack_payload()).status_code == 200
+
+    response = client.post(
+        "/api/v1/runs",
+        json={
+            "scenario_id": "scenario-ev-hub-v1",
+            "model_pack_id": "model-pack-ev-hub-v1",
+            "seed": 4242,
+            "realtime_mode": "sil",
+            "control_policy": "deadline",
+            "adapters": [],
+            "assertions": [],
+        },
+    )
+    assert response.status_code == 200
+    run_id = response.json()["run_id"]
+
+    status = _wait_for_terminal_state(client, run_id)
+    assert status["state"] == "completed"
+
+    record = client.get(f"/api/v1/runs/{run_id}/record")
+    assert record.status_code == 200
+    summary = record.json()["summary"]
+    assert summary["sessions_total"] == 2
+    assert summary["sessions_completed"] >= 1
+    assert summary["energy_delivered_kwh"] > 0
+    assert summary["ev_peak_power_kw"] > 0
+    assert summary["sla_met_pct"] >= 0

@@ -106,6 +106,26 @@ class SimulationResult:
     watchdog_summary: SafetySummary
 
 
+@dataclass
+class EVSessionState:
+    session_id: str
+    arrival_ms: int
+    deadline_ms: int
+    requested_kwh: float
+    max_power_kw: float
+    priority: int
+    delivered_kwh: float = 0.0
+    first_charge_ms: int | None = None
+
+    @property
+    def remaining_kwh(self) -> float:
+        return max(0.0, self.requested_kwh - self.delivered_kwh)
+
+    @property
+    def completed(self) -> bool:
+        return self.remaining_kwh <= 1e-6
+
+
 def run_simulation(
     run_id: str,
     scenario: ScenarioDefinition,
@@ -114,6 +134,7 @@ def run_simulation(
     realtime_mode: str,
     adapters: list[AdapterPlugin],
     run_assertions: list[AssertionSpec],
+    control_policy: str = "fair_share",
     telemetry_callback: Callable[[TelemetrySample], None] | None = None,
 ) -> SimulationResult:
     params = model_pack.parameter_set
@@ -138,6 +159,9 @@ def run_simulation(
         "ncrit_on": bool(params.get("ncrit_on", True)),
         "inv_mode": str(params.get("inv_mode", "grid_following")),
     }
+    ev_hub_max_power_kw = float(params.get("ev_hub_max_power_kw", 0.0))
+    ev_peak_shave_limit_kw = float(params.get("ev_peak_shave_limit_kw", ev_hub_max_power_kw))
+    ev_default_session_max_power_kw = float(params.get("ev_default_session_max_power_kw", 22.0))
 
     freq = float(state["nominal_freq_hz"])
     volt = float(state["nominal_voltage_v"])
@@ -156,6 +180,15 @@ def run_simulation(
     backlog_warned = False
     events = scenario.timeline_events
     event_idx = 0
+    ev_events = scenario.ev_session_events
+    ev_event_idx = 0
+    ev_active_sessions: dict[str, EVSessionState] = {}
+    ev_sessions_total = 0
+    ev_sessions_completed = 0
+    ev_sla_met = 0
+    ev_wait_s_total = 0.0
+    ev_energy_delivered_kwh = 0.0
+    ev_peak_power_kw = 0.0
     watchdog_fail_safe = False
     watchdog_fail_reason = ""
     watchdog_ticks_ok = 0
@@ -164,6 +197,86 @@ def run_simulation(
     watchdog_last_tick_by_adapter = defaultdict(int)
     watchdog_last_ok_by_adapter = defaultdict(int)
     digest = hashlib.sha256()
+
+    def _finalize_ev_session(session: EVSessionState, departure_ts_ms: int) -> None:
+        nonlocal ev_sessions_completed
+        nonlocal ev_sla_met
+        nonlocal ev_wait_s_total
+
+        start_charge_ms = session.first_charge_ms if session.first_charge_ms is not None else departure_ts_ms
+        wait_ms = max(0, start_charge_ms - session.arrival_ms)
+        ev_wait_s_total += wait_ms / 1000.0
+
+        if session.completed:
+            ev_sessions_completed += 1
+            if departure_ts_ms <= session.deadline_ms:
+                ev_sla_met += 1
+
+    def _allocate_ev_power_kw(ts_ms: int) -> float:
+        nonlocal ev_energy_delivered_kwh
+        nonlocal ev_peak_power_kw
+
+        if ev_hub_max_power_kw <= 0:
+            return 0.0
+
+        sessions = [s for s in ev_active_sessions.values() if not s.completed]
+        if not sessions:
+            return 0.0
+
+        hub_cap_kw = ev_hub_max_power_kw
+        if control_policy == "peak_shave" and ev_peak_shave_limit_kw > 0:
+            hub_cap_kw = min(hub_cap_kw, ev_peak_shave_limit_kw)
+        if hub_cap_kw <= 0:
+            return 0.0
+
+        allocations: dict[str, float] = {s.session_id: 0.0 for s in sessions}
+        if control_policy == "deadline":
+            weights: dict[str, float] = {}
+            for session in sessions:
+                hours_left = max(
+                    (session.deadline_ms - ts_ms) / 3_600_000,
+                    max(1e-6, scenario.tick_ms / 3_600_000),
+                )
+                needed_kw = min(session.max_power_kw, session.remaining_kwh / hours_left)
+                weights[session.session_id] = max(0.1, needed_kw) * float(session.priority)
+            total_weight = sum(weights.values())
+            for session in sessions:
+                share = hub_cap_kw / len(sessions) if total_weight <= 0 else hub_cap_kw * (weights[session.session_id] / total_weight)
+                allocations[session.session_id] = min(session.max_power_kw, share)
+        else:
+            share = hub_cap_kw / len(sessions)
+            for session in sessions:
+                allocations[session.session_id] = min(session.max_power_kw, share)
+
+        allocated_kw = sum(allocations.values())
+        remaining_kw = max(0.0, hub_cap_kw - allocated_kw)
+        if remaining_kw > 1e-6:
+            for session in sorted(sessions, key=lambda s: (s.priority, s.remaining_kwh), reverse=True):
+                headroom = max(0.0, session.max_power_kw - allocations[session.session_id])
+                add_kw = min(headroom, remaining_kw)
+                allocations[session.session_id] += add_kw
+                remaining_kw -= add_kw
+                if remaining_kw <= 1e-6:
+                    break
+
+        dt_hours = scenario.tick_ms / 3_600_000
+        delivered_step_kwh = 0.0
+        total_actual_kw = 0.0
+        for session in sessions:
+            target_kw = allocations[session.session_id]
+            if target_kw <= 0:
+                continue
+            if session.first_charge_ms is None:
+                session.first_charge_ms = ts_ms
+            step_kwh = min(session.remaining_kwh, target_kw * dt_hours)
+            actual_kw = step_kwh / dt_hours if dt_hours > 0 else 0.0
+            session.delivered_kwh += step_kwh
+            delivered_step_kwh += step_kwh
+            total_actual_kw += actual_kw
+
+        ev_energy_delivered_kwh += delivered_step_kwh
+        ev_peak_power_kw = max(ev_peak_power_kw, total_actual_kw)
+        return total_actual_kw
 
     def _telemetry_worker() -> None:
         while not telemetry_stop.is_set() or not telemetry_queue.empty():
@@ -195,6 +308,33 @@ def run_simulation(
                 _apply_event(state, event.target, event.action, event.value)
                 event_idx += 1
 
+            while ev_event_idx < len(ev_events) and ev_events[ev_event_idx].at_ms <= ts:
+                ev_event = ev_events[ev_event_idx]
+                if ev_event.action == "session_arrival":
+                    if ev_event.session_id in ev_active_sessions:
+                        _finalize_ev_session(ev_active_sessions[ev_event.session_id], ts)
+                    requested_kwh = max(0.0, float(ev_event.requested_kwh))
+                    deadline_ms = ev_event.departure_ms if ev_event.departure_ms is not None else scenario.duration_ms
+                    ev_active_sessions[ev_event.session_id] = EVSessionState(
+                        session_id=ev_event.session_id,
+                        arrival_ms=ts,
+                        deadline_ms=max(ts, deadline_ms),
+                        requested_kwh=requested_kwh,
+                        max_power_kw=max(0.1, float(ev_event.max_power_kw or ev_default_session_max_power_kw)),
+                        priority=ev_event.priority,
+                    )
+                    ev_sessions_total += 1
+                elif ev_event.action == "session_departure":
+                    session = ev_active_sessions.pop(ev_event.session_id, None)
+                    if session is not None:
+                        _finalize_ev_session(session, ts)
+                ev_event_idx += 1
+
+            expired_session_ids = [sid for sid, session in ev_active_sessions.items() if ts >= session.deadline_ms]
+            for session_id in expired_session_ids:
+                session = ev_active_sessions.pop(session_id)
+                _finalize_ev_session(session, ts)
+
             effects = _compute_disturbance_effects(scenario.disturbances, ts)
             if effects["grid_outage"]:
                 state["grid_on"] = False
@@ -207,6 +347,8 @@ def run_simulation(
             load_step_kw = float(effects["load_step_kw"])
 
             demand_kw = max(0.0, critical_kw + noncritical_kw + load_step_kw + rng.gauss(0, 0.3))
+            ev_power_kw = _allocate_ev_power_kw(ts)
+            demand_kw += ev_power_kw
 
             sim_hour = (10.0 + ts / 3_600_000) % 24
             pv_shape = max(0.0, 1.0 - abs(sim_hour - 12.0) / 6.0)
@@ -314,6 +456,9 @@ def run_simulation(
                 TelemetrySample(ts=ts, source="twin_core", asset_id="diesel", metric="diesel_power_kw", value=round(diesel_kw, 6), unit="kW", run_id=run_id),
                 TelemetrySample(ts=ts, source="twin_core", asset_id="grid", metric="grid_on", value=int(bool(state["grid_on"])), unit="bool", run_id=run_id),
                 TelemetrySample(ts=ts, source="twin_core", asset_id="io", metric="io_latency_ms", value=round(latency, 6), unit="ms", run_id=run_id),
+                TelemetrySample(ts=ts, source="twin_core", asset_id="ev_hub", metric="ev_total_power_kw", value=round(ev_power_kw, 6), unit="kW", run_id=run_id),
+                TelemetrySample(ts=ts, source="twin_core", asset_id="ev_hub", metric="ev_active_sessions", value=len(ev_active_sessions), unit="count", run_id=run_id),
+                TelemetrySample(ts=ts, source="twin_core", asset_id="ev_hub", metric="ev_sessions_completed", value=ev_sessions_completed, unit="count", run_id=run_id),
             ]
             for sample in samples:
                 try:
@@ -343,6 +488,9 @@ def run_simulation(
         telemetry_stop.set()
         telemetry_queue.join()
         worker.join(timeout=1.0)
+        for session in list(ev_active_sessions.values()):
+            _finalize_ev_session(session, scenario.duration_ms)
+        ev_active_sessions.clear()
 
     sorted_lat = sorted(io_latencies_ms)
     p99_index = max(0, min(len(sorted_lat) - 1, math.ceil(0.99 * len(sorted_lat)) - 1))
@@ -367,6 +515,12 @@ def run_simulation(
         tick_drift_avg_ms=round(drift_avg, 6),
         tick_drift_max_ms=round(drift_max, 6),
         tick_drift_p99_ms=round(drift_p99, 6),
+        sessions_total=ev_sessions_total,
+        sessions_completed=ev_sessions_completed,
+        avg_wait_s=round(ev_wait_s_total / ev_sessions_total, 6) if ev_sessions_total > 0 else 0.0,
+        energy_delivered_kwh=round(ev_energy_delivered_kwh, 6),
+        ev_peak_power_kw=round(ev_peak_power_kw, 6),
+        sla_met_pct=round((ev_sla_met / ev_sessions_total) * 100.0, 6) if ev_sessions_total > 0 else 0.0,
     )
 
     assertion_results, pass_fail = evaluate_assertions(summary, scenario.expected_assertions, run_assertions)
@@ -402,6 +556,12 @@ def evaluate_assertions(
         "tick_drift_avg_ms": summary.tick_drift_avg_ms,
         "tick_drift_max_ms": summary.tick_drift_max_ms,
         "tick_drift_p99_ms": summary.tick_drift_p99_ms,
+        "sessions_total": float(summary.sessions_total),
+        "sessions_completed": float(summary.sessions_completed),
+        "avg_wait_s": summary.avg_wait_s,
+        "energy_delivered_kwh": summary.energy_delivered_kwh,
+        "ev_peak_power_kw": summary.ev_peak_power_kw,
+        "sla_met_pct": summary.sla_met_pct,
     }
 
     merged: list[AssertionSpec] = [

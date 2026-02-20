@@ -42,6 +42,16 @@ class ExpectedAssertion(BaseModel):
     threshold: float
 
 
+class EVSessionEvent(BaseModel):
+    at_ms: int = Field(ge=0)
+    action: Literal["session_arrival", "session_departure"] = "session_arrival"
+    session_id: str = Field(min_length=1)
+    requested_kwh: float = Field(default=0.0, ge=0.0)
+    max_power_kw: float = Field(default=22.0, gt=0.0)
+    departure_ms: int | None = Field(default=None, ge=0)
+    priority: int = Field(default=1, ge=1, le=10)
+
+
 class ScenarioDefinition(BaseModel):
     id: str = Field(min_length=3)
     version: str = Field(min_length=1)
@@ -49,6 +59,7 @@ class ScenarioDefinition(BaseModel):
     duration_ms: int = Field(default=60_000, gt=0)
     tick_ms: int = Field(default=40, gt=0)
     timeline_events: list[TimelineEvent] = Field(default_factory=list)
+    ev_session_events: list[EVSessionEvent] = Field(default_factory=list)
     disturbances: list[Disturbance] = Field(default_factory=list)
     expected_assertions: list[ExpectedAssertion] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -56,6 +67,7 @@ class ScenarioDefinition(BaseModel):
     @model_validator(mode="after")
     def sort_events(self) -> "ScenarioDefinition":
         self.timeline_events = sorted(self.timeline_events, key=lambda e: e.at_ms)
+        self.ev_session_events = sorted(self.ev_session_events, key=lambda e: e.at_ms)
         return self
 
 
@@ -118,6 +130,7 @@ class RunRequest(BaseModel):
     model_pack_id: str = Field(min_length=3)
     seed: int = Field(default=42)
     realtime_mode: Literal["sil", "hil_realtime"] = "sil"
+    control_policy: Literal["fair_share", "deadline", "peak_shave"] = "fair_share"
     adapters: list[AdapterConfig] = Field(default_factory=list)
     assertions: list[AssertionSpec] = Field(default_factory=list)
     hardware_meta: dict[str, Any] = Field(default_factory=dict)
@@ -155,6 +168,12 @@ class RunSummary(BaseModel):
     tick_drift_avg_ms: float = 0.0
     tick_drift_max_ms: float = 0.0
     tick_drift_p99_ms: float = 0.0
+    sessions_total: int = 0
+    sessions_completed: int = 0
+    avg_wait_s: float = 0.0
+    energy_delivered_kwh: float = 0.0
+    ev_peak_power_kw: float = 0.0
+    sla_met_pct: float = 0.0
     audit_fingerprint_sha256: str = ""
 
 
