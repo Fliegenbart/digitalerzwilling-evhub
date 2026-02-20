@@ -165,6 +165,7 @@ class RunService:
                     realtime_mode=record.request.realtime_mode,
                     adapters=adapters,
                     run_assertions=record.request.assertions,
+                    control_policy=record.request.control_policy,
                     telemetry_callback=on_sample,
                 )
 
