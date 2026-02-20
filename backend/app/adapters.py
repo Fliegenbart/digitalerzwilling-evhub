@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import math
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -113,17 +114,22 @@ def _register_spec(spec: str) -> tuple[int, float]:
 
 
 def _coerce_numeric(value: Any) -> float:
+    def _ensure_finite(number: float) -> float:
+        if math.isnan(number) or math.isinf(number):
+            raise ValueError(f"Numeric value cannot be NaN or Infinity: {value!r}")
+        return number
+
     if isinstance(value, bool):
-        return 1.0 if value else 0.0
+        return _ensure_finite(1.0 if value else 0.0)
     if isinstance(value, (int, float)):
-        return float(value)
+        return _ensure_finite(float(value))
     if isinstance(value, str):
         lv = value.strip().lower()
         if lv in {"true", "on", "1"}:
-            return 1.0
+            return _ensure_finite(1.0)
         if lv in {"false", "off", "0"}:
-            return 0.0
-        return float(value)
+            return _ensure_finite(0.0)
+        return _ensure_finite(float(value))
     raise ValueError(f"Unsupported numeric value: {value!r}")
 
 
