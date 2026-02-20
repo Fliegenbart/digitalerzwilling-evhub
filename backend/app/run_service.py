@@ -11,7 +11,18 @@ from uuid import uuid4
 from .config import Settings
 from .adapters import build_adapters
 from .deterministic import run_simulation
-from .models import ModelPack, RunRecord, RunRequest, RunState, RunStatus, SafetyResponse, SafetySummary, ScenarioDefinition
+from .models import (
+    ModelPack,
+    RunRecord,
+    RunRequest,
+    RunState,
+    RunStatus,
+    SafetyResponse,
+    SafetySummary,
+    ScenarioDefinition,
+    TelemetrySample,
+)
+from .observability import InfluxTelemetryWriter, RUNS_TOTAL, TICK_DRIFT_P99, WATCHDOG_MISSES
 from .reporting import build_report_payload, write_pdf_report
 from .storage import FileStorage, StorageError
 
@@ -124,22 +135,39 @@ class RunService:
                 state=record.status.state.value,
             )
 
+        influx = None
+        if self.settings.influx_token:
+            influx = InfluxTelemetryWriter(
+                self.settings.influx_url,
+                self.settings.influx_token,
+                self.settings.influx_org,
+                self.settings.influx_bucket,
+            )
+        telemetry_path = self.storage.run_dir(run_id) / "telemetry.jsonl"
+
         try:
             scenario = self.storage.get_scenario(record.request.scenario_id)
             model_pack = self.storage.get_model_pack(record.request.model_pack_id)
             adapters = build_adapters(record.request.adapters)
 
-            result = run_simulation(
-                run_id=run_id,
-                scenario=scenario,
-                model_pack=model_pack,
-                seed=record.request.seed,
-                realtime_mode=record.request.realtime_mode,
-                adapters=adapters,
-                run_assertions=record.request.assertions,
-            )
+            with telemetry_path.open("w", encoding="utf-8") as f_out:
 
-            telemetry_path = self.storage.save_telemetry(run_id, result.telemetry)
+                def on_sample(sample: TelemetrySample) -> None:
+                    f_out.write(json.dumps(sample.model_dump(mode="json"), sort_keys=True) + "\n")
+                    if influx:
+                        influx.write_sample(run_id, sample)
+
+                result = run_simulation(
+                    run_id=run_id,
+                    scenario=scenario,
+                    model_pack=model_pack,
+                    seed=record.request.seed,
+                    realtime_mode=record.request.realtime_mode,
+                    adapters=adapters,
+                    run_assertions=record.request.assertions,
+                    telemetry_callback=on_sample,
+                )
+
             audit_fingerprint = self._compute_audit_fingerprint(record.request, scenario, model_pack, telemetry_path)
 
             with self._lock:
@@ -169,6 +197,10 @@ class RunService:
                 record.status.progress = 100
                 record.status.end_ts = datetime.now(timezone.utc)
                 self.storage.save_run_record(record)
+                RUNS_TOTAL.labels(state="completed", realtime_mode=record.request.realtime_mode).inc()
+                TICK_DRIFT_P99.set(result.summary.tick_drift_p99_ms)
+                if result.watchdog_summary.watchdog_misses > 0:
+                    WATCHDOG_MISSES.inc(result.watchdog_summary.watchdog_misses)
                 if result.watchdog_summary.watchdog_fail_safe:
                     _log_event(
                         "watchdog_fail_safe",
@@ -198,6 +230,7 @@ class RunService:
                 )
 
         except Exception as exc:
+            RUNS_TOTAL.labels(state="failed", realtime_mode=record.request.realtime_mode).inc()
             with self._lock:
                 failed = self.storage.get_run_record(run_id)
                 failed.status.state = RunState.failed
@@ -226,6 +259,9 @@ class RunService:
                     progress=failed.status.progress,
                 )
             raise
+        finally:
+            if influx:
+                influx.close()
 
     def get_run_status(self, run_id: str) -> RunStatus:
         return self.storage.get_run_record(run_id).status

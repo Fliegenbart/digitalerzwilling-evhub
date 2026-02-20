@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
+from prometheus_client import make_asgi_app
 
 from .config import Settings
 from .mapping_profiles import MappingProfileError, get_profile, list_profiles
@@ -216,6 +217,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             return service.get_run_safety(run_id)
         except StorageError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    app.mount("/metrics", make_asgi_app())
 
     return app
 

@@ -8,6 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from threading import Event, Thread
+from typing import Callable
 
 from .adapters import AdapterPlugin
 from .models import (
@@ -113,6 +114,7 @@ def run_simulation(
     realtime_mode: str,
     adapters: list[AdapterPlugin],
     run_assertions: list[AssertionSpec],
+    telemetry_callback: Callable[[TelemetrySample], None] | None = None,
 ) -> SimulationResult:
     params = model_pack.parameter_set
     rng = random.Random(seed)
@@ -149,7 +151,6 @@ def run_simulation(
     io_latencies_ms: list[float] = []
     tick_drift_abs_ms: list[float] = []
     tick_drift_signed_ms: list[float] = []
-    telemetry: list[TelemetrySample] = []
     telemetry_queue: Queue[TelemetrySample] = Queue(maxsize=20_000)
     telemetry_stop = Event()
     backlog_warned = False
@@ -162,6 +163,7 @@ def run_simulation(
     watchdog_last_heartbeat_ts_ms = 0
     watchdog_last_tick_by_adapter = defaultdict(int)
     watchdog_last_ok_by_adapter = defaultdict(int)
+    digest = hashlib.sha256()
 
     def _telemetry_worker() -> None:
         while not telemetry_stop.is_set() or not telemetry_queue.empty():
@@ -169,7 +171,13 @@ def run_simulation(
                 sample = telemetry_queue.get(timeout=0.05)
             except Empty:
                 continue
-            telemetry.append(sample)
+            digest.update(
+                f"{sample.ts}|{sample.asset_id}|{sample.metric}|{sample.value}|{sample.unit}|{sample.quality}\n".encode(
+                    "utf-8"
+                )
+            )
+            if telemetry_callback:
+                telemetry_callback(sample)
             telemetry_queue.task_done()
 
     worker = Thread(target=_telemetry_worker, daemon=True)
@@ -315,6 +323,12 @@ def run_simulation(
                         backlog_warned = True
                     raise RuntimeError("telemetry_queue_backpressure") from exc
 
+            if realtime_mode == "hil_realtime":
+                elapsed_sec = time.perf_counter() - tick_start
+                target_sec = scenario.tick_ms / 1000.0
+                if elapsed_sec < target_sec:
+                    time.sleep(target_sec - elapsed_sec)
+
             tick_duration_ms = (time.perf_counter() - tick_start) * 1000.0
             drift = tick_duration_ms - scenario.tick_ms
             tick_drift_signed_ms.append(drift)
@@ -339,11 +353,6 @@ def run_simulation(
     drift_avg = sum(tick_drift_abs_ms) / len(tick_drift_abs_ms) if tick_drift_abs_ms else 0.0
     drift_max = max(tick_drift_abs_ms) if tick_drift_abs_ms else 0.0
 
-    digest = hashlib.sha256()
-    for sample in telemetry:
-        digest.update(
-            f"{sample.ts}|{sample.asset_id}|{sample.metric}|{sample.value}|{sample.unit}|{sample.quality}\n".encode("utf-8")
-        )
     telemetry_hash = digest.hexdigest()
 
     summary = RunSummary(
@@ -370,7 +379,7 @@ def run_simulation(
         last_heartbeat_ts_ms=watchdog_last_heartbeat_ts_ms,
     )
     return SimulationResult(
-        telemetry=telemetry,
+        telemetry=[],
         summary=summary,
         assertion_results=assertion_results,
         pass_fail=pass_fail,
